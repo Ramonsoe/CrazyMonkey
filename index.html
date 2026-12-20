@@ -163,6 +163,19 @@
   .wheelUnit.min{ right:calc(50% + 4px); }
   .wheelUnit.sec{ left:calc(50% + 4px); }
   .wheellabel{ text-align:center; font-size:13px; color:var(--ink-dim); margin-top:8px; }
+  .cdBlock{ text-align:center; transition:opacity .25s ease; }
+  .cdBlock.dim{ opacity:.4; }
+  .cdLabel{ font-size:13px; letter-spacing:.08em; text-transform:uppercase; color:var(--ink-faint); margin:0; }
+  .cdTime{ font-size:72px; font-variant-numeric:tabular-nums; margin:0; }
+  #cdWrap.dual .cdTime{ font-size:60px; }
+  #cdWrap.dual .cdBlock + .cdBlock{ margin-top:10px; }
+  .timerRound{ font-size:34px; font-weight:500; color:var(--amber); margin:0 0 10px; letter-spacing:-.01em; }
+  .rdots{ display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin:0 0 18px; min-height:0; }
+  .rdot{ width:11px; height:11px; border-radius:50%; border:1.5px solid var(--ink-faint); box-sizing:border-box; }
+  .rdot.done{ background:var(--amber-dim); border-color:var(--amber-dim); }
+  .rdot.now{ background:var(--amber); border-color:var(--amber); }
+  .audioBanner{ width:100%; background:rgba(217,123,63,.14); border:1px solid var(--amber); color:var(--amber);
+    border-radius:12px; padding:12px 14px; font-size:14px; line-height:1.4; margin-top:14px; }
 </style>
 </head>
 <body>
@@ -407,11 +420,22 @@
   <div class="screen hidden" id="timerSessionScreen" style="justify-content:space-between;align-items:center;text-align:center;">
     <div class="sessHeader">
       <span class="modeTag">Timer</span>
-      <span class="timeLeft" id="timerRoundTag">Round 1 / 8</span>
+      <span class="timeLeft" id="timerStageLabel">Countdown 1</span>
     </div>
+    <div class="audioBanner hidden" id="audioBanner" onclick="restoreAudio()">Sound was paused by the screen lock. Tap here to turn it back on.</div>
     <div class="stageWrap" style="flex-direction:column;">
-      <p class="seglabel" id="timerStageLabel" style="margin-bottom:0;">Countdown 1</p>
-      <p class="stateMain" id="timerDisplay" style="font-size:64px;font-variant-numeric:tabular-nums;">1:00</p>
+      <p class="timerRound" id="timerRoundBig">Round 1 / 1</p>
+      <div class="rdots" id="timerDots"></div>
+      <div id="cdWrap">
+        <div class="cdBlock" id="cdBlock1">
+          <p class="cdLabel hidden" id="cdLabel1">Countdown 1</p>
+          <p class="stateMain cdTime" id="timerDisplay">1:00</p>
+        </div>
+        <div class="cdBlock hidden" id="cdBlock2">
+          <p class="cdLabel" id="cdLabel2">Countdown 2</p>
+          <p class="stateMain cdTime" id="timerDisplay2">0:30</p>
+        </div>
+      </div>
     </div>
     <div class="sessFooter">
       <button onclick="timerTogglePause()" id="timerPauseBtn">Pause</button>
@@ -620,9 +644,21 @@ function releaseWakeLock(){
   if(wakeLock){ wakeLock.release().catch(()=>{}); wakeLock = null; }
 }
 document.addEventListener('visibilitychange', async ()=>{
-  if(document.visibilityState === 'visible' && session && session.running){
+  if(document.visibilityState === 'visible' && ((session && session.running) || (timerState && timerState.running))){
     await acquireWakeLock();
   }
+  if(document.visibilityState === 'visible') onReturnToTimer();
+  if(document.visibilityState === 'visible' && swRunning){
+    await acquireWakeLock();
+    document.getElementById('swDisplay').textContent = swFormat(swElapsedMs + (Date.now() - swStartTs));
+  }
+});
+window.addEventListener('pageshow', ()=>{ onReturnToTimer(); });
+// Any tap after a lock is a user gesture, which is what iOS needs to let audio start again.
+['touchend','click'].forEach(ev=>{
+  document.addEventListener(ev, ()=>{
+    if(timerState && timerState.running && audioCtx && audioCtx.state !== 'running') restoreAudio();
+  }, {passive:true});
 });
 
 /* ---------- screen nav ---------- */
@@ -672,8 +708,8 @@ function selectIntervalSub(sub){
     swReset();
     show('stopwatchScreen');
   }else{
-    buildTimerSetupScreen();
     show('timerSetupScreen');
+    buildTimerSetupScreen();
   }
 }
 
@@ -692,19 +728,19 @@ function swFormat(ms){
 }
 function swTick(){
   if(!swRunning) return;
-  const now = performance.now();
+  const now = Date.now();   // wall clock: keeps counting while the phone is locked
   document.getElementById('swDisplay').textContent = swFormat(swElapsedMs + (now - swStartTs));
   swRaf = requestAnimationFrame(swTick);
 }
 function swToggle(){
   if(swRunning){
-    swElapsedMs += performance.now() - swStartTs;
+    swElapsedMs += Date.now() - swStartTs;
     swRunning = false;
     if(swRaf) cancelAnimationFrame(swRaf);
     document.getElementById('swToggleBtn').textContent = 'Resume';
     releaseWakeLock();
   }else{
-    swStartTs = performance.now();
+    swStartTs = Date.now();
     swRunning = true;
     document.getElementById('swToggleBtn').textContent = 'Pause';
     acquireWakeLock();
@@ -801,10 +837,18 @@ function initWheelPicker(elId, min, max, currentValue, onChange){
       }, 80);
     }, { passive:true });
   }
-  // set scroll position to reflect currentValue (e.g. when switching modes / reopening setup)
+  // set scroll position to reflect currentValue (after layout, so it also works right after the screen appears)
   const clampedVal = Math.max(min, Math.min(max, currentValue||0));
-  el.scrollTop = (clampedVal-min) * itemH;
-  highlightWheelOpt(el, clampedVal);
+  el.style.overscrollBehavior = 'contain';
+  const apply = ()=>{ el.scrollTop = (clampedVal-min) * itemH; highlightWheelOpt(el, clampedVal); };
+  apply();
+  requestAnimationFrame(apply);
+}
+
+function getWheelValue(elId, min, max){
+  const el = document.getElementById(elId);
+  const idx = Math.round(el.scrollTop / 44);
+  return min + Math.max(0, Math.min(max-min, idx));
 }
 
 function highlightWheelOpt(el, val){
@@ -820,27 +864,126 @@ function fmtMS(totalSec){
 
 function ensureAudioCtx(){
   if(!audioCtx){
-    try{ audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }catch(e){}
+    try{
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      audioCtx.onstatechange = ()=>{ if(audioCtx.state === 'running') showAudioBanner(false); };
+    }catch(e){}
   }
+  // iOS sets the state to 'interrupted' (not only 'suspended') after a screen lock
+  if(audioCtx && audioCtx.state !== 'running'){ audioCtx.resume().catch(()=>{}); }
   return audioCtx;
 }
-function playBeep(loud){
+
+let beepEl = null;           // <audio> element used as a backup when WebAudio stays silent
+const wavCache = {};
+function makeWavUrl(seconds, amp){
+  const key = seconds + '/' + amp;
+  if(wavCache[key]) return wavCache[key];
+  const rate = 22050, n = Math.max(1, Math.floor(seconds * rate));
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const w = (o, s)=>{ for(let i=0;i<s.length;i++) v.setUint8(o+i, s.charCodeAt(i)); };
+  w(0,'RIFF'); v.setUint32(4, 36 + n*2, true); w(8,'WAVE'); w(12,'fmt ');
+  v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+  v.setUint32(24,rate,true); v.setUint32(28,rate*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true);
+  w(36,'data'); v.setUint32(40, n*2, true);
+  const fade = Math.min(Math.floor(n/2), Math.floor(rate*0.03));
+  for(let i=0;i<n;i++){
+    let g = amp;
+    if(i < fade) g *= i / fade;
+    if(i > n - fade) g *= (n - i) / fade;
+    const s = Math.sin(2*Math.PI*1100*i/rate) + 0.12*Math.sin(2*Math.PI*2200*i/rate);
+    v.setInt16(44 + i*2, Math.round(s / 1.12 * g * 32767), true);
+  }
+  wavCache[key] = URL.createObjectURL(new Blob([buf], {type:'audio/wav'}));
+  return wavCache[key];
+}
+
+// Call from a user tap: unlocks audio on iOS without making any audible sound.
+function unlockAudio(){
   const ctx = ensureAudioCtx();
-  if(!ctx) return;
-  const durMs = (timerSetup.alarmSec||1) * 1000;
+  if(ctx){
+    try{
+      const buf = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buf; src.connect(ctx.destination); src.start(0);
+    }catch(e){}
+  }
+  try{
+    if(!beepEl){ beepEl = new Audio(); beepEl.preload = 'auto'; }
+    beepEl.src = makeWavUrl(0.1, 0);        // silent clip: unlocks the element for later beeps
+    const p = beepEl.play();
+    if(p && p.then) p.then(()=>{ beepEl.pause(); }).catch(()=>{});
+  }catch(e){}
+}
+
+function showAudioBanner(show){
+  const b = document.getElementById('audioBanner');
+  if(b) b.classList.toggle('hidden', !show);
+}
+function restoreAudio(){
+  unlockAudio();
+  const ctx = audioCtx;
+  if(!ctx){ showAudioBanner(false); return; }
+  ctx.resume().then(()=>showAudioBanner(ctx.state !== 'running')).catch(()=>{});
+}
+function onReturnToTimer(){
+  if(!(timerState && timerState.running)) return;
+  timerTick();                                   // catch up immediately after a lock
+  const ctx = audioCtx;
+  if(ctx && ctx.state !== 'running'){
+    ctx.resume().catch(()=>{});
+    setTimeout(()=>{
+      if(timerState && timerState.running && audioCtx && audioCtx.state !== 'running') showAudioBanner(true);
+    }, 400);
+  }
+}
+
+function webBeep(ctx, loud, durOverride){
+  const dur = durOverride || timerSetup.alarmSec || 1;
+  const now = ctx.currentTime;
+  const peak = loud ? 0.6 : 0.16;
   const osc = ctx.createOscillator();
+  const osc2 = ctx.createOscillator();      // soft overtone for a brighter, clearer tone
+  const gain2 = ctx.createGain();
   const gain = ctx.createGain();
-  osc.type = 'sine';
-  osc.frequency.value = 880;
-  const peak = loud ? 0.4 : 0.12;
-  gain.gain.value = peak;
+  osc.type = 'sine';  osc.frequency.value = 1100;
+  osc2.type = 'sine'; osc2.frequency.value = 2200;
+  gain2.gain.value = 0.12;
+  osc2.connect(gain2); gain2.connect(gain);
+  gain.gain.setValueAtTime(0, now);
+  gain.gain.linearRampToValueAtTime(peak, now + 0.01);
+  gain.gain.setValueAtTime(peak, now + Math.max(0.02, dur - 0.08));
+  gain.gain.linearRampToValueAtTime(0, now + dur);
   osc.connect(gain); gain.connect(ctx.destination);
-  osc.start();
-  const fadeStart = Math.max(0, durMs - 80);
+  osc.start(now);  osc2.start(now);
+  osc.stop(now + dur + 0.02);  osc2.stop(now + dur + 0.02);
+}
+function fallbackBeep(loud, durOverride){
+  try{
+    if(!beepEl) return;
+    beepEl.src = makeWavUrl(durOverride || timerSetup.alarmSec || 1, loud ? 0.6 : 0.16);
+    beepEl.currentTime = 0;
+    const p = beepEl.play();
+    if(p && p.catch) p.catch(()=>{});
+  }catch(e){}
+}
+function playBeep(loud, durOverride){
+  const ctx = ensureAudioCtx();
+  if(ctx && ctx.state === 'running'){ webBeep(ctx, loud, durOverride); return; }
+  // Context was interrupted (for example by a screen lock): try to revive it, otherwise use the backup.
+  let done = false;
+  if(ctx){
+    ctx.resume().then(()=>{
+      if(!done && ctx.state === 'running'){ done = true; webBeep(ctx, loud, durOverride); }
+    }).catch(()=>{});
+  }
   setTimeout(()=>{
-    try{ gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.08); }catch(e){}
-  }, fadeStart);
-  setTimeout(()=>{ osc.stop(); }, durMs);
+    if(done) return;
+    done = true;
+    fallbackBeep(loud, durOverride);
+    showAudioBanner(true);
+  }, 250);
 }
 function doVibrate(){
   if('vibrate' in navigator) navigator.vibrate((timerSetup.alarmSec||1) * 1000);
@@ -854,72 +997,121 @@ function fireBeepSetting(){
   }
 }
 
+function startBeep(){
+  // short beep (0.2 s) at the very start of the timer only, not at later rounds
+  if(timerSetup.beep === 'loud' || timerSetup.beep === 'vibrate-beep') playBeep(true, 0.2);
+  else if(timerSetup.beep === 'less-loud') playBeep(false, 0.2);
+}
 function startTimerSession(){
+  // read wheel positions directly so a just-finished scroll is never missed
+  timerSetup.cd1 = getWheelValue('wp-cd1-min',0,20)*60 + getWheelValue('wp-cd1-sec',0,59);
+  timerSetup.cd2 = getWheelValue('wp-cd2-min',0,20)*60 + getWheelValue('wp-cd2-sec',0,59);
+  if(timerSetup.cd1 <= 0 && timerSetup.cd2 <= 0){
+    document.getElementById('timerWakeNote').textContent = 'Set at least one countdown above 0:00.';
+    return;
+  }
+  unlockAudio(); // silent: lets later beeps play on iOS
+  showAudioBanner(false);
   show('timerSessionScreen');
   acquireWakeLock();
   timerState = {
     round: 1,
     totalRounds: timerSetup.rounds,
     stage: 1,
-    remaining: timerSetup.cd1,
+    remainingMs: 0,
+    endAt: 0,
     running: true,
     paused: false
   };
-  if(timerSetup.cd1<=0 && timerSetup.cd2>0){
-    timerState.stage = 2;
-    timerState.remaining = timerSetup.cd2;
-  }
+  timerBeginStage(timerSetup.cd1 > 0 ? 1 : 2);
+  startBeep();
   document.getElementById('timerPauseBtn').textContent = 'Pause';
+  timerInterval = setInterval(timerTick, 200);
+}
+
+function timerStageSecs(stage){ return stage === 1 ? timerSetup.cd1 : timerSetup.cd2; }
+
+function timerBeginStage(stage){
+  timerState.stage = stage;
+  timerState.remainingMs = timerStageSecs(stage) * 1000;
+  timerState.endAt = Date.now() + timerState.remainingMs;   // wall clock: keeps counting while the phone is locked
   renderTimerState();
-  fireBeepSetting();
-  timerInterval = setInterval(timerTick, 1000);
+}
+
+// Move on to the next countdown or round, continuing from the previous end time so no time is lost.
+// Returns false when all rounds are finished.
+function timerAdvanceOne(){
+  if(timerState.stage === 1 && timerSetup.cd2 > 0){
+    timerState.stage = 2;
+  }else{
+    if(timerState.round >= timerState.totalRounds) return false;
+    timerState.round++;
+    timerState.stage = timerSetup.cd1 > 0 ? 1 : 2;
+  }
+  timerState.endAt += timerStageSecs(timerState.stage) * 1000;
+  return true;
 }
 
 function renderTimerState(){
-  document.getElementById('timerRoundTag').textContent = `Round ${timerState.round} / ${timerState.totalRounds}`;
-  document.getElementById('timerStageLabel').textContent = `Countdown ${timerState.stage}`;
-  document.getElementById('timerDisplay').textContent = fmtMS(timerState.remaining);
+  const secsLeft = Math.max(0, Math.ceil(timerState.remainingMs / 1000));
+  const dual = timerSetup.cd1 > 0 && timerSetup.cd2 > 0;   // both countdowns in use: show both
+  document.getElementById('timerRoundBig').textContent = `Round ${timerState.round} / ${timerState.totalRounds}`;
+  document.getElementById('cdWrap').classList.toggle('dual', dual);
+  document.getElementById('cdBlock2').classList.toggle('hidden', !dual);
+  document.getElementById('cdLabel1').classList.toggle('hidden', !dual);
+  if(dual){
+    // the running countdown shows its time left, the other shows its full length and is dimmed
+    document.getElementById('timerDisplay').textContent  = fmtMS(timerState.stage === 1 ? secsLeft : timerSetup.cd1);
+    document.getElementById('timerDisplay2').textContent = fmtMS(timerState.stage === 2 ? secsLeft : timerSetup.cd2);
+    document.getElementById('cdBlock1').classList.toggle('dim', timerState.stage !== 1);
+    document.getElementById('cdBlock2').classList.toggle('dim', timerState.stage !== 2);
+    document.getElementById('timerStageLabel').textContent = '';
+  }else{
+    document.getElementById('timerDisplay').textContent = fmtMS(secsLeft);
+    document.getElementById('cdBlock1').classList.remove('dim');
+    document.getElementById('timerStageLabel').textContent = `Countdown ${timerState.stage}`;
+  }
+  renderTimerDots();
+}
+
+function renderTimerDots(){
+  const box = document.getElementById('timerDots');
+  const total = timerState.totalRounds;
+  if(total < 2 || total > 12){ box.innerHTML = ''; return; }
+  if(box.childElementCount !== total){
+    box.innerHTML = '';
+    for(let i=0;i<total;i++){ box.appendChild(document.createElement('span')); }
+  }
+  Array.prototype.forEach.call(box.children, (d, i)=>{
+    d.className = 'rdot' + (i < timerState.round - 1 ? ' done' : (i === timerState.round - 1 ? ' now' : ''));
+  });
 }
 
 function timerTick(){
   if(!timerState || !timerState.running || timerState.paused) return;
-  timerState.remaining--;
-  if(timerState.remaining < 0){
-    advanceTimerStage();
-    return;
+  const now = Date.now();
+  let crossed = false, lastCrossAt = 0, finished = false;
+  while(now >= timerState.endAt){
+    crossed = true;
+    lastCrossAt = timerState.endAt;
+    if(!timerAdvanceOne()){ finished = true; break; }
   }
-  renderTimerState();
-}
-
-function advanceTimerStage(){
-  fireBeepSetting();
-  if(timerState.stage === 1){
-    if(timerSetup.cd2 > 0){
-      timerState.stage = 2;
-      timerState.remaining = timerSetup.cd2;
-      renderTimerState();
-      return;
-    }
-    // cd2 skipped, fall through to next round
-  }
-  // finished stage 2, or stage1 with no stage2: move to next round
-  if(timerState.round >= timerState.totalRounds){
-    timerStop(true);
-    return;
-  }
-  timerState.round++;
-  timerState.stage = 1;
-  timerState.remaining = timerSetup.cd1;
-  if(timerSetup.cd1<=0 && timerSetup.cd2>0){
-    timerState.stage = 2;
-    timerState.remaining = timerSetup.cd2;
-  }
+  // Beep for a boundary that just passed; boundaries that passed while the screen was locked stay silent.
+  if(crossed && now - lastCrossAt < 3000) fireBeepSetting();
+  if(finished){ timerStop(true); return; }
+  timerState.remainingMs = timerState.endAt - now;
   renderTimerState();
 }
 
 function timerTogglePause(){
-  if(!timerState) return;
-  timerState.paused = !timerState.paused;
+  if(!timerState || !timerState.running) return;
+  if(!timerState.paused){
+    timerState.remainingMs = Math.max(0, timerState.endAt - Date.now());
+    timerState.paused = true;
+  }else{
+    timerState.endAt = Date.now() + timerState.remainingMs;
+    timerState.paused = false;
+  }
   document.getElementById('timerPauseBtn').textContent = timerState.paused ? 'Resume' : 'Pause';
 }
 
@@ -932,8 +1124,10 @@ function timerStop(showZero){
   if(timerInterval){ clearInterval(timerInterval); timerInterval = null; }
   if(timerState){ timerState.running = false; }
   releaseWakeLock();
+  showAudioBanner(false);
   if(showZero && timerState){
-    document.getElementById('timerDisplay').textContent = '0:00';
+    timerState.remainingMs = 0;
+    renderTimerState();
   }
 }
 
